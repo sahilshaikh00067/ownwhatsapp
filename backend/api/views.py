@@ -612,8 +612,10 @@ def send_whatsapp(request):
         })
 
     except Exception as e:
-        print("SEND ERROR:", e)
-        return Response({"status": "error"})
+        import traceback
+        traceback.print_exc()
+        print("SEND ERROR:", repr(e))
+        return Response({"status": "error", "message": repr(e)})
 
 
 @api_view(["GET"])
