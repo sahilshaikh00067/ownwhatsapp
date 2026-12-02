@@ -517,7 +517,7 @@ def send_whatsapp(request):
         d = request.data
 
         results     = d.get("results", [])
-        message     = d.get("message", "")
+        message     = d.get("message", "") 
         total       = int(d.get("total", 0))
         user_id     = d.get("user_id")
         status      = d.get("status", "completed")
