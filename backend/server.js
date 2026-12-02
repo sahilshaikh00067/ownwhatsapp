@@ -1,6 +1,6 @@
 /**
- * WhatsApp QR Device Backend — Baileys (NO Chrome) — Render-ready
- * QR in 1-3 seconds. Same endpoints as before, React frontend unchanged.
+ * WhatsApp QR Device Backend — Baileys (NO Chrome) — Render-ready (v3)
+ * QR in 1-3 seconds. Same endpoints, React frontend unchanged.
  *
  * Status flow: creating -> qr -> authenticated -> ready
  *              (any) -> error | disconnected
@@ -14,6 +14,7 @@ const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const pino = require("pino");
 const qrcode = require("qrcode");
+const multer = require("multer");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -37,14 +38,24 @@ const MAX_DEVICES = Number(process.env.MAX_DEVICES || 50);
 const API_KEY = process.env.API_KEY || "";
 const MAX_RECONNECTS = Number(process.env.MAX_RECONNECTS || 6);
 
+const DJANGO_URL = process.env.DJANGO_URL || "https://ownwhatsapp-backend-django.onrender.com";
+const QUEUE_THRESHOLD = Number(process.env.QUEUE_THRESHOLD || 20); // same as Django + React
+const BG_THRESHOLD = Number(process.env.BG_THRESHOLD || 30);       // admin: above this runs in background
+const DELAY_MIN = Number(process.env.DELAY_MIN_MS || 1500);
+const DELAY_MAX = Number(process.env.DELAY_MAX_MS || 4000);
+const ADMIN_NUMBER = process.env.ADMIN_NUMBER || ""; // e.g. 919876543210
+
 // Render: attach Persistent Disk and set SESSIONS_DIR=/var/data/sessions
 // otherwise login sessions are lost on every restart/deploy.
 const SESSIONS_DIR = process.env.SESSIONS_DIR || path.join(__dirname, "sessions");
+const UPLOADS_DIR = process.env.UPLOADS_DIR || path.join(__dirname, "uploads");
 
-try {
-  fs.mkdirSync(SESSIONS_DIR, { recursive: true });
-} catch (error) {
-  console.error("SESSION DIRECTORY ERROR:", error.message);
+for (const dir of [SESSIONS_DIR, UPLOADS_DIR]) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    console.error("DIRECTORY ERROR:", dir, error.message);
+  }
 }
 
 const logger = pino({ level: "silent" });
@@ -164,7 +175,7 @@ app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
 app.use((req, res, next) => {
-  res.set("Cache-Control", "no-store");
+  if (!req.path.startsWith("/uploads")) res.set("Cache-Control", "no-store");
   next();
 });
 
@@ -193,7 +204,7 @@ const socks = new Map();       // deviceId -> { sock, token }
 const devices = new Map();     // deviceId -> state
 const pending = new Set();     // inside createDevice right now
 const retrying = new Set();    // waiting for reconnect
-const reconnects = new Map(); // deviceId -> consecutive reconnects without success
+const reconnects = new Map();  // deviceId -> consecutive reconnects without success
 
 let tokenSeq = 0;
 let waVersion = null;
@@ -205,6 +216,8 @@ const log = (...args) => console.log(`[${now()}]`, ...args);
 const validDeviceId = (id) => typeof id === "string" && DEVICE_RE.test(id);
 const getDeviceState = (id) => devices.get(id);
 const isBusy = (id) => socks.has(id) || pending.has(id) || retrying.has(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const randomBetween = (a, b) => Math.floor(a + Math.random() * (b - a));
 
 function setDeviceState(deviceId, patch) {
   const old = devices.get(deviceId) || {
@@ -240,8 +253,9 @@ function deleteSessionFiles(deviceId) {
 }
 
 function normalizeNumber(number) {
-  const digits = String(number || "").replace(/\D/g, "");
-  if (digits.length < 8 || digits.length > 15) return null;
+  let digits = String(number || "").replace(/\D/g, "");
+  if (digits.length === 10) digits = "91" + digits; // Indian 10-digit -> add country code
+  if (digits.length < 11 || digits.length > 15) return null;
   return `${digits}@s.whatsapp.net`;
 }
 
@@ -260,8 +274,8 @@ async function getVersion() {
 
 function closeSocket(entry) {
   if (!entry) return;
-  try { entry.sock.ev.removeAllListeners("connection.update"); } catch (_) {}
-  try { entry.sock.end(undefined); } catch (_) {}
+  try { entry.sock.ev.removeAllListeners("connection.update"); } catch (_) { }
+  try { entry.sock.end(undefined); } catch (_) { }
 }
 
 function dropSocket(deviceId) {
@@ -695,6 +709,247 @@ app.post("/send-single", async (req, res) => {
 });
 
 /* =========================================================
+   BULK SEND  (/send-bulk)  — used by React WappCampaign
+========================================================= */
+
+// Report page shows media from <backend>/uploads/<file name>
+app.use("/uploads", express.static(UPLOADS_DIR));
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, UPLOADS_DIR),
+    filename: (req, file, cb) => cb(null, path.basename(file.originalname)),
+  }),
+  limits: { fileSize: 20 * 1024 * 1024, files: 10 },
+});
+
+function pickReadyDevice() {
+  for (const [deviceId, data] of devices.entries()) {
+    if (data.status === "ready" && socks.has(deviceId)) return deviceId;
+  }
+  return null;
+}
+
+/* One campaign at a time per device (others wait in line) */
+const deviceLocks = new Map();
+
+function withDeviceLock(deviceId, task) {
+  const prev = deviceLocks.get(deviceId) || Promise.resolve();
+  const run = prev.then(task, task);
+  const tail = run.catch(() => { });
+  deviceLocks.set(deviceId, tail);
+  tail.then(() => {
+    if (deviceLocks.get(deviceId) === tail) deviceLocks.delete(deviceId);
+  });
+  return run;
+}
+
+/* Save finished campaign to Django, retries if Django is asleep */
+async function saveToDjango(payload) {
+  for (let i = 0; i < 4; i++) {
+    try {
+      const r = await fetch(`${DJANGO_URL}/api/send-whatsapp/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const j = await r.json().catch(() => ({}));
+
+      if (r.ok && j.status !== "error") {
+        log("DJANGO SAVE:", j.status, "| campaign", payload.campaign_id || j.campaign_id || "-");
+        return j;
+      }
+      if (j.status === "failed") {
+        log("DJANGO REFUSED:", j.message);
+        return j; // e.g. insufficient balance, retry is pointless
+      }
+      log("DJANGO SAVE RETRY:", r.status);
+    } catch (error) {
+      log("DJANGO SAVE ERROR:", error.message);
+    }
+    await sleep(5000 * (i + 1));
+  }
+  console.error("DJANGO SAVE GAVE UP for user", payload.user_id);
+  return null;
+}
+
+async function sendOne(sock, rawNumber, message, files) {
+  const jid = normalizeNumber(rawNumber);
+  if (!jid) return "failed";
+
+  const [found] = await withTimeout(sock.onWhatsApp(jid), 20000, "CHECK_TIMEOUT");
+  if (!found || !found.exists) return "nonwa";
+
+  if (!files.length) {
+    await withTimeout(sock.sendMessage(found.jid, { text: message }), 30000, "SEND_TIMEOUT");
+    return "sent";
+  }
+
+  let caption = message || undefined; // text goes as caption of the first media only
+
+  for (const f of files) {
+    let content;
+    if (f.mimetype.startsWith("image/")) content = { image: f.buffer, caption };
+    else if (f.mimetype.startsWith("video/")) content = { video: f.buffer, caption, mimetype: f.mimetype };
+    else content = { document: f.buffer, mimetype: f.mimetype || "application/pdf", fileName: f.name, caption };
+
+    await withTimeout(sock.sendMessage(found.jid, content), 60000, "SEND_TIMEOUT");
+    caption = undefined;
+  }
+
+  return "sent";
+}
+
+async function runBulk(deviceId, numbers, message, files, filesData) {
+  const results = [];
+
+  for (let i = 0; i < numbers.length; i++) {
+    const number = numbers[i];
+    let status = "failed";
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const entry = socks.get(deviceId);
+        const ready = entry && devices.get(deviceId)?.status === "ready";
+        if (!ready) throw new Error("DEVICE_NOT_READY");
+
+        status = await sendOne(entry.sock, number, message, files);
+        break;
+      } catch (error) {
+        log("BULK SEND ERROR:", number, `(try ${attempt + 1})`, error.message);
+        status = "failed";
+        if (error.message === "DEVICE_NOT_READY") break;
+        await sleep(1500);
+      }
+    }
+
+    results.push({ number, status, files: filesData });
+
+    if (i < numbers.length - 1) await sleep(randomBetween(DELAY_MIN, DELAY_MAX));
+  }
+
+  return results;
+}
+
+app.post("/send-bulk", upload.array("files", 10), async (req, res) => {
+  try {
+    const body = req.body || {};
+
+    const numbers = [...new Set([].concat(body.numbers || []).map((n) => String(n).trim()).filter(Boolean))];
+    const message = String(body.message || "").trim();
+    const userRole = String(body.userRole || "user").toLowerCase();
+    const userId = body.userId || "";
+    const campaignId = body.campaignId || "";
+
+    if (!numbers.length) {
+      return res.status(400).json({ status: "failed", message: "No numbers" });
+    }
+
+    const uploaded = req.files || [];
+
+    if (!message && !uploaded.length) {
+      return res.status(400).json({ status: "failed", message: "Message or media required" });
+    }
+
+    const deviceId = pickReadyDevice();
+
+    if (!deviceId) {
+      return res.json({
+        status: "no_device",
+        message: "No WhatsApp device connected. Scan the QR first.",
+      });
+    }
+
+    const files = uploaded.map((f) => ({
+      buffer: fs.readFileSync(f.path),
+      mimetype: f.mimetype || "",
+      name: f.originalname,
+    }));
+    const filesData = uploaded.map((f) => ({ name: f.originalname, type: f.mimetype }));
+
+    const isAdmin = userRole === "admin";
+    const isLarge = !isAdmin && numbers.length > QUEUE_THRESHOLD;
+
+    /* ---------- LARGE (non-admin): queue, send later, then tell Django ---------- */
+    if (isLarge) {
+      const delayMs = Number(process.env.QUEUE_DELAY_MS || randomBetween(25 * 60 * 1000, 35 * 60 * 1000));
+
+      log(`QUEUED CAMPAIGN: ${numbers.length} numbers, user ${userId}, campaign ${campaignId}, starts in ${Math.round(delayMs / 60000)} min`);
+
+      if (ADMIN_NUMBER) {
+        const entry = socks.get(deviceId);
+        const adminJid = normalizeNumber(ADMIN_NUMBER);
+        if (entry && adminJid) {
+          entry.sock
+            .sendMessage(adminJid, {
+              text: `New campaign queued\nUser ID: ${userId}\nNumbers: ${numbers.length}\nCampaign ID: ${campaignId}`,
+            })
+            .catch((e) => log("ADMIN ALERT ERROR:", e.message));
+        }
+      }
+
+      setTimeout(async () => {
+        try {
+          const currentDevice = pickReadyDevice() || deviceId;
+          const results = await withDeviceLock(currentDevice, () =>
+            runBulk(currentDevice, numbers, message, files, filesData)
+          );
+
+          if (campaignId) {
+            await saveToDjango({
+              results,
+              message,
+              total: numbers.length,
+              user_id: userId,
+              campaign_id: campaignId,
+              status: "completed",
+            });
+          }
+        } catch (error) {
+          console.error("QUEUE WORKER ERROR:", error);
+        }
+      }, delayMs);
+
+      return res.json({ status: "approval_pending", total: numbers.length, campaignId });
+    }
+
+    /* ---------- ADMIN, big batch: run in background, server saves the report ---------- */
+    if (numbers.length > BG_THRESHOLD) {
+      log(`BACKGROUND CAMPAIGN: ${numbers.length} numbers, user ${userId}`);
+
+      withDeviceLock(deviceId, async () => {
+        const results = await runBulk(deviceId, numbers, message, files, filesData);
+
+        if (userId) {
+          await saveToDjango({
+            results,
+            message,
+            total: numbers.length,
+            user_id: userId,
+            status: "completed",
+          });
+        } else {
+          console.error("BACKGROUND CAMPAIGN: userId missing, report not saved");
+        }
+      }).catch((error) => console.error("BACKGROUND WORKER ERROR:", error));
+
+      // React only refreshes the report list for this status; the report row appears when sending finishes
+      return res.json({ status: "approval_pending", total: numbers.length });
+    }
+
+    /* ---------- SMALL batch: send now, React saves the report ---------- */
+    const results = await withDeviceLock(deviceId, () =>
+      runBulk(deviceId, numbers, message, files, filesData)
+    );
+
+    return res.json({ status: "completed", total: numbers.length, results });
+  } catch (error) {
+    console.error("SEND-BULK ERROR:", error);
+    return res.status(500).json({ status: "failed", message: error.message || "Bulk send failed" });
+  }
+});
+
+/* =========================================================
    RESTORE SESSIONS (needs persistent SESSIONS_DIR)
 ========================================================= */
 
@@ -729,7 +984,7 @@ async function restoreSessions() {
       console.error("RESTORE ERROR:", deviceId, error.message);
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await sleep(1000);
   }
 }
 
@@ -752,6 +1007,7 @@ app.listen(PORT, "0.0.0.0", async (error) => {
   log(`SERVER RUNNING ON PORT ${PORT} (Baileys, no Chrome)`);
   log(`NODE ID: ${NODE_ID} | MAX DEVICES: ${MAX_DEVICES}`);
   log(`SESSIONS_DIR: ${SESSIONS_DIR}`);
+  log(`UPLOADS_DIR: ${UPLOADS_DIR}`);
   log("TEST PAGE: /app");
   log("========================================");
 
