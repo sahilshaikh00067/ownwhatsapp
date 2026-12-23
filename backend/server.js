@@ -24,8 +24,7 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   Browsers,
-} = require("@whiskeysockets/baileys");
-
+} = require("baileys");
 /* =========================================================
    CONFIG
 ========================================================= */
