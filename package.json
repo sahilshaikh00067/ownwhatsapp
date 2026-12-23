@@ -19,6 +19,7 @@
     "@mui/x-data-grid": "^7.28.3",
     "@tailwindcss/vite": "^4.0.17",
     "axios": "^1.8.4",
+    "baileys": "7.2.2",
     "bootstrap": "^5.3.3",
     "express-rate-limit": "^8.5.2",
     "formik": "^2.4.6",

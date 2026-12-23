@@ -773,30 +773,43 @@ async function saveToDjango(payload) {
   return null;
 }
 
+async function step(label, promise, ms) {
+  try {
+    return await withTimeout(promise, ms, `${label}_TIMEOUT`);
+  } catch (e) {
+    console.error(`STEP FAILED: ${label} |`, e.message, "| code:", e.data, "\n", e.stack);
+    throw e;
+  }
+}
+
 async function sendOne(sock, rawNumber, message, files) {
   const jid = normalizeNumber(rawNumber);
   if (!jid) return "failed";
 
-  const [found] = await withTimeout(sock.onWhatsApp(jid), 20000, "CHECK_TIMEOUT");
-  if (!found || !found.exists) return "nonwa";
+  let target = jid;
+  try {
+    const [found] = (await step("CHECK", sock.onWhatsApp(jid), 20000)) || [];
+    if (!found?.exists) return "nonwa";
+    target = found.jid;
+  } catch (_) {
+    log("Number check fail hua, direct send try kar rahe hain:", jid);
+  }
 
   if (!files.length) {
-    await withTimeout(sock.sendMessage(found.jid, { text: message }), 30000, "SEND_TIMEOUT");
+    await step("SEND_TEXT", sock.sendMessage(target, { text: message }), 30000);
     return "sent";
   }
 
-  let caption = message || undefined; // text goes as caption of the first media only
-
+  let caption = message || undefined;
   for (const f of files) {
     let content;
     if (f.mimetype.startsWith("image/")) content = { image: f.buffer, caption };
     else if (f.mimetype.startsWith("video/")) content = { video: f.buffer, caption, mimetype: f.mimetype };
     else content = { document: f.buffer, mimetype: f.mimetype || "application/pdf", fileName: f.name, caption };
 
-    await withTimeout(sock.sendMessage(found.jid, content), 60000, "SEND_TIMEOUT");
+    await step("SEND_MEDIA", sock.sendMessage(target, content), 60000);
     caption = undefined;
   }
-
   return "sent";
 }
 

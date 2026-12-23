@@ -493,6 +493,7 @@ def get_credit_logs(request):
 # ══════════════════════════════════════════════════════════════════
 
 @api_view(["POST"])
+@transaction.atomic
 def send_whatsapp(request):
     """
     POST /api/send-whatsapp/
@@ -612,6 +613,7 @@ def send_whatsapp(request):
         })
 
     except Exception as e:
+        transaction.set_rollback(True)
         import traceback
         traceback.print_exc()
         print("SEND ERROR:", repr(e))
