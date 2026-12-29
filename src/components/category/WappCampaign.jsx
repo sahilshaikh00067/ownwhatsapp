@@ -152,98 +152,26 @@ function useObjectUrls(files) {
 // doesn't care that form state has already been cleared. Talks to
 // the report screen purely via window events.
 // ─────────────────────────────────────────────
-async function runCampaignInBackground({ numberList, images, video, pdf, message, user, isLarge }) {
+async function runCampaignInBackground({ numberList, images, video, pdf, message, user }) {
   try {
-    const filesData = buildFilesData(images, video, pdf);
-    let campaignId = null;
-
-    // ── STEP 1: For large batches, pre-save as "pending" ──
-    if (isLarge) {
-      const pendingData = await safeFetch(`${API_DJANGO}/api/send-whatsapp/`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          results: numberList.map((n) => ({ number: n, status: "pending", files: filesData })),
-          message,
-          total: numberList.length,
-          user_id: user.id,
-          status: "pending",
-        }),
-      });
-
-      if (pendingData.status === "failed") {
-        console.error("Campaign pre-save failed:", pendingData.message);
-        return;
-      }
-
-      campaignId = pendingData.campaign_id || null;
-
-      if (pendingData.remaining_credit !== undefined) {
-        sessionStorage.setItem("user", JSON.stringify({ ...user, credit: pendingData.remaining_credit }));
-        window.dispatchEvent(new Event("creditUpdated"));
-      }
-
-      // Pending row now exists — let the Report tab pick it up immediately.
-      window.dispatchEvent(new Event("campaignUpdated"));
-
-      // 🔥 Fall through to Node call below — Node sends the admin
-      // WhatsApp alert + schedules 25-35 min auto-complete.
-    }
-
-    // ── STEP 2: Send to Node (handles the real WhatsApp sending) ──
     const formData = new FormData();
     numberList.forEach((n) => formData.append("numbers", n));
     formData.append("message", message || "");
     formData.append("userRole", user?.role || "user");
-    if (user?.id) formData.append("userId", user.id);
-    if (campaignId) formData.append("campaignId", campaignId);
+    formData.append("userId", user?.id || "");
     images.forEach((img) => formData.append("files", img));
     if (video) formData.append("files", video);
     if (pdf) formData.append("files", pdf);
 
+    // Credit katna aur report save karna ab Node server karta hai
     const data = await safeFetch(`${API_NODE}/send-bulk`, { method: "POST", body: formData });
-
-    if (data.status === "blocked" || data.status === "no_device") {
-      console.error("Campaign failed:", data.status, data.message);
-      return;
-    }
-    if (data.status === "Pending" || data.status === "approval_pending") {
-      window.dispatchEvent(new Event("campaignUpdated"));
-      return;
-    }
-    if (!user?.id) {
-      console.error("Session missing — could not save completed campaign.");
-      return;
-    }
-
-    // ── STEP 3: Save completed campaign to Django ──
-    const updatedResults = (data.results || []).map((r) => ({ ...r, files: filesData }));
-
-    const saveData = await safeFetch(`${API_DJANGO}/api/send-whatsapp/`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        results: updatedResults,
-        message,
-        total: data.total || numberList.length,
-        user_id: user.id,
-        status: "completed",
-      }),
-    });
-
-    if (saveData.status === "failed") {
-      console.error("Campaign save failed:", saveData.message);
-      return;
-    }
-
-    if (saveData.remaining_credit !== undefined) {
-      sessionStorage.setItem("user", JSON.stringify({ ...user, credit: saveData.remaining_credit }));
-    }
+    if (data.status !== "approval_pending") alert(data.message || "Campaign nahi gaya");
 
     window.dispatchEvent(new Event("campaignUpdated"));
     window.dispatchEvent(new Event("creditUpdated"));
   } catch (err) {
     console.error("BACKGROUND SEND ERROR:", err);
+    alert("Campaign ka status pata nahi chala. Dobara bhejne se pehle report check karo.");
   }
 }
 
@@ -508,6 +436,12 @@ export default function WappCampaign() {
     if (!numberList.length) {
       setShowConfirm(false);
       showModal("error", "No Numbers!", "Please enter at least one number.");
+      return;
+    }
+
+    if (!isAdmin && numberList.length > (user?.credit ?? 0)) {
+      setShowConfirm(false);
+      showModal("error", "Balance kam hai ❌", `Balance: ${user?.credit ?? 0}, Numbers: ${numberList.length}`);
       return;
     }
 

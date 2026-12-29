@@ -749,7 +749,7 @@ async function saveToDjango(payload) {
     try {
       const r = await fetch(`${DJANGO_URL}/api/send-whatsapp/`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Internal-Key": process.env.INTERNAL_KEY || "" },
         body: JSON.stringify(payload),
       });
       const j = await r.json().catch(() => ({}));
@@ -846,115 +846,57 @@ async function runBulk(deviceId, numbers, message, files, filesData) {
 app.post("/send-bulk", upload.array("files", 10), async (req, res) => {
   try {
     const body = req.body || {};
-
     const numbers = [...new Set([].concat(body.numbers || []).map((n) => String(n).trim()).filter(Boolean))];
     const message = String(body.message || "").trim();
-    const userRole = String(body.userRole || "user").toLowerCase();
-    const userId = body.userId || "";
-    const campaignId = body.campaignId || "";
-
-    if (!numbers.length) {
-      return res.status(400).json({ status: "failed", message: "No numbers" });
-    }
-
+    const userRole = String(req.authUser?.role || body.userRole || "user").toLowerCase();
+    const userId = req.authUser?.id || body.userId || "";
     const uploaded = req.files || [];
 
-    if (!message && !uploaded.length) {
-      return res.status(400).json({ status: "failed", message: "Message or media required" });
-    }
+    if (!userId) return res.status(400).json({ status: "failed", message: "Login required" });
+    if (!numbers.length) return res.status(400).json({ status: "failed", message: "No numbers" });
+    if (!message && !uploaded.length) return res.status(400).json({ status: "failed", message: "Message or media required" });
 
     const deviceId = pickReadyDevice();
+    if (!deviceId) return res.json({ status: "no_device", message: "No WhatsApp device connected. Scan the QR first." });
 
-    if (!deviceId) {
-      return res.json({
-        status: "no_device",
-        message: "No WhatsApp device connected. Scan the QR first.",
-      });
-    }
-
-    const files = uploaded.map((f) => ({
-      buffer: fs.readFileSync(f.path),
-      mimetype: f.mimetype || "",
-      name: f.originalname,
-    }));
+    const files = uploaded.map((f) => ({ buffer: fs.readFileSync(f.path), mimetype: f.mimetype || "", name: f.originalname }));
     const filesData = uploaded.map((f) => ({ name: f.originalname, type: f.mimetype }));
+    const base = { message, total: numbers.length, user_id: userId };
 
-    const isAdmin = userRole === "admin";
-    const isLarge = !isAdmin && numbers.length > QUEUE_THRESHOLD;
+    // PEHLE credit kato. Balance kam hua to kuch nahi bheja jayega.
+    const reserved = await saveToDjango({
+      ...base,
+      status: "pending",
+      results: numbers.map((number) => ({ number, status: "pending", files: filesData })),
+    });
+    if (reserved?.status !== "saved") {
+      return res.json({ status: "blocked", message: reserved?.message || "Credit check nahi ho paya, dobara try karo" });
+    }
+    const campaignId = reserved.campaign_id;
 
-    /* ---------- LARGE (non-admin): queue, send later, then tell Django ---------- */
-    if (isLarge) {
+    const run = async (device) => {
+      const results = await withDeviceLock(device, () => runBulk(device, numbers, message, files, filesData));
+      await saveToDjango({ ...base, results, campaign_id: campaignId, status: "completed" });
+    };
+    const logError = (error) => console.error("CAMPAIGN WORKER ERROR:", error);
+
+    if (userRole !== "admin" && numbers.length > QUEUE_THRESHOLD) {
       const delayMs = Number(process.env.QUEUE_DELAY_MS || randomBetween(25 * 60 * 1000, 35 * 60 * 1000));
-
-      log(`QUEUED CAMPAIGN: ${numbers.length} numbers, user ${userId}, campaign ${campaignId}, starts in ${Math.round(delayMs / 60000)} min`);
-
-      if (ADMIN_NUMBER) {
-        const entry = socks.get(deviceId);
-        const adminJid = normalizeNumber(ADMIN_NUMBER);
-        if (entry && adminJid) {
-          entry.sock
-            .sendMessage(adminJid, {
-              text: `New campaign queued\nUser ID: ${userId}\nNumbers: ${numbers.length}\nCampaign ID: ${campaignId}`,
-            })
-            .catch((e) => log("ADMIN ALERT ERROR:", e.message));
-        }
+      log(`QUEUED CAMPAIGN ${campaignId}: ${numbers.length} numbers, user ${userId}`);
+      const adminJid = ADMIN_NUMBER && normalizeNumber(ADMIN_NUMBER);
+      if (adminJid) {
+        socks.get(deviceId)?.sock
+          .sendMessage(adminJid, { text: `New campaign queued\nUser ID: ${userId}\nNumbers: ${numbers.length}\nCampaign ID: ${campaignId}` })
+          .catch((e) => log("ADMIN ALERT ERROR:", e.message));
       }
-
-      setTimeout(async () => {
-        try {
-          const currentDevice = pickReadyDevice() || deviceId;
-          const results = await withDeviceLock(currentDevice, () =>
-            runBulk(currentDevice, numbers, message, files, filesData)
-          );
-
-          if (campaignId) {
-            await saveToDjango({
-              results,
-              message,
-              total: numbers.length,
-              user_id: userId,
-              campaign_id: campaignId,
-              status: "completed",
-            });
-          }
-        } catch (error) {
-          console.error("QUEUE WORKER ERROR:", error);
-        }
-      }, delayMs);
-
-      return res.json({ status: "approval_pending", total: numbers.length, campaignId });
+      setTimeout(() => run(pickReadyDevice() || deviceId).catch(logError), delayMs);
+    } else if (numbers.length > BG_THRESHOLD) {
+      run(deviceId).catch(logError);
+    } else {
+      await run(deviceId);
     }
 
-    /* ---------- ADMIN, big batch: run in background, server saves the report ---------- */
-    if (numbers.length > BG_THRESHOLD) {
-      log(`BACKGROUND CAMPAIGN: ${numbers.length} numbers, user ${userId}`);
-
-      withDeviceLock(deviceId, async () => {
-        const results = await runBulk(deviceId, numbers, message, files, filesData);
-
-        if (userId) {
-          await saveToDjango({
-            results,
-            message,
-            total: numbers.length,
-            user_id: userId,
-            status: "completed",
-          });
-        } else {
-          console.error("BACKGROUND CAMPAIGN: userId missing, report not saved");
-        }
-      }).catch((error) => console.error("BACKGROUND WORKER ERROR:", error));
-
-      // React only refreshes the report list for this status; the report row appears when sending finishes
-      return res.json({ status: "approval_pending", total: numbers.length });
-    }
-
-    /* ---------- SMALL batch: send now, React saves the report ---------- */
-    const results = await withDeviceLock(deviceId, () =>
-      runBulk(deviceId, numbers, message, files, filesData)
-    );
-
-    return res.json({ status: "completed", total: numbers.length, results });
+    return res.json({ status: "approval_pending", total: numbers.length, campaignId });
   } catch (error) {
     console.error("SEND-BULK ERROR:", error);
     return res.status(500).json({ status: "failed", message: error.message || "Bulk send failed" });
