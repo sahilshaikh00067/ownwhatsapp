@@ -25,6 +25,9 @@ const {
   fetchLatestBaileysVersion,
   Browsers,
 } = require("baileys");
+// DATABASE_URL ho to login database me, warna pehle jaisa folder me
+const db = process.env.DATABASE_URL ? require("./dbAuth") : null;
+
 /* =========================================================
    CONFIG
 ========================================================= */
@@ -243,6 +246,7 @@ function withTimeout(promise, ms, label) {
 const sessionPath = (deviceId) => path.join(SESSIONS_DIR, `session-${deviceId}`);
 
 function deleteSessionFiles(deviceId) {
+  db?.deleteDbDevice(deviceId).catch((e) => log("DB SESSION DELETE ERROR:", e.message));
   try {
     fs.rmSync(sessionPath(deviceId), { recursive: true, force: true });
     log("SESSION DELETED:", deviceId);
@@ -296,7 +300,9 @@ async function removeDevice(deviceId, deleteSession = true) {
 ========================================================= */
 
 async function connect(deviceId) {
-  const { state, saveCreds } = await useMultiFileAuthState(sessionPath(deviceId));
+  const { state, saveCreds } = db
+    ? await db.useDbAuthState(deviceId)
+    : await useMultiFileAuthState(sessionPath(deviceId));
   const version = await getVersion();
 
   const token = ++tokenSeq;
@@ -318,7 +324,7 @@ async function connect(deviceId) {
   socks.set(deviceId, { sock, token });
   const isCurrent = () => socks.get(deviceId)?.token === token;
 
-  sock.ev.on("creds.update", saveCreds);
+  sock.ev.on("creds.update", () => saveCreds().catch((e) => log("SESSION SAVE ERROR:", e.message)));
 
   sock.ev.on("connection.update", async (update) => {
     if (!isCurrent()) return;
@@ -381,7 +387,7 @@ async function connect(deviceId) {
       }
 
       // QR was not scanned in time
-      if (code === DisconnectReason.timedOut && status === "qr") {
+      if (code === DisconnectReason.timedOut && status === "qr" && !state.creds.me) {
         deleteSessionFiles(deviceId);
         failDevice(deviceId, {
           status: "disconnected",
@@ -394,7 +400,9 @@ async function connect(deviceId) {
       const restart = code === DisconnectReason.restartRequired;
 
       const used = reconnects.get(deviceId) || 0;
-      if (!restart && used >= MAX_RECONNECTS) {
+      // scan ho chuka login: kabhi haar mat maano
+      const linked = Boolean(state.creds.me);
+      if (!restart && !linked && used >= MAX_RECONNECTS) {
         failDevice(deviceId, {
           status: "error",
           error: `CONNECTION_FAILED: ${reason}. Click Retry.`,
@@ -403,7 +411,7 @@ async function connect(deviceId) {
       }
       if (!restart) reconnects.set(deviceId, used + 1);
 
-      if (status !== "qr") {
+      if (restart || linked || status !== "qr") {
         setDeviceState(deviceId, {
           status: restart ? "authenticated" : "creating",
           qr: "",
@@ -411,19 +419,23 @@ async function connect(deviceId) {
         });
       }
 
-      retrying.add(deviceId);
-      setTimeout(() => {
-        retrying.delete(deviceId);
-        if (!devices.has(deviceId) || socks.has(deviceId)) return;
-        connect(deviceId).catch((error) => {
-          console.error("RECONNECT ERROR:", deviceId, error.message);
-          failDevice(deviceId, { status: "error", error: `INITIALIZE_ERROR: ${error.message}` });
-        });
-      }, restart ? 100 : 2000);
+      scheduleReconnect(deviceId, restart ? 100 : Math.min(2000 * (used + 1), 60000));
     }
   });
 
   return sock;
+}
+
+function scheduleReconnect(deviceId, delay) {
+  retrying.add(deviceId);
+  setTimeout(() => {
+    retrying.delete(deviceId);
+    if (!devices.has(deviceId) || socks.has(deviceId)) return;
+    connect(deviceId).catch((error) => {
+      console.error("RECONNECT ERROR:", deviceId, error.message);
+      if (devices.has(deviceId)) scheduleReconnect(deviceId, 30000); // DB / network thodi der me wapas
+    });
+  }, delay);
 }
 
 async function createDevice(deviceId) {
@@ -913,6 +925,25 @@ async function restoreSessions() {
     return;
   }
 
+  if (db) {
+    try {
+      const ids = await db.listDbDevices();
+      log(`FOUND ${ids.length} SAVED SESSIONS (database)`);
+      for (const deviceId of ids) {
+        log("RESTORING DEVICE:", deviceId);
+        createDevice(deviceId).catch((error) => {
+          console.error("RESTORE ERROR:", deviceId, error.message);
+          scheduleReconnect(deviceId, 30000);
+        });
+        await sleep(1000);
+      }
+    } catch (error) {
+      log("SESSION READ ERROR:", error.message);
+      setTimeout(restoreSessions, 30000);
+    }
+    return;
+  }
+
   let folders = [];
   try {
     folders = fs
@@ -972,9 +1003,10 @@ app.listen(PORT, "0.0.0.0", async (error) => {
    SHUTDOWN + SAFETY
 ========================================================= */
 
-function shutdown(signal) {
+async function shutdown(signal) {
   log(`${signal}: SHUTTING DOWN`);
   for (const entry of socks.values()) closeSocket(entry);
+  if (db) await Promise.race([db.flush(), sleep(5000)]);
   process.exit(0);
 }
 
